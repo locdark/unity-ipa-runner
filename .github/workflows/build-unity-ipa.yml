@@ -1,0 +1,228 @@
+name: Build Unity iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Backend Job ID"
+        required: true
+        type: string
+      download_url:
+        description: "URL to download zipped Xcode project"
+        required: true
+        type: string
+      upload_url:
+        description: "URL to PUT the built .ipa file"
+        required: true
+        type: string
+      callback_url:
+        description: "URL to POST job status updates"
+        required: true
+        type: string
+      job_token:
+        description: "Single-use token for authenticating with backend"
+        required: true
+        type: string
+      app_name:
+        description: "Optional override for App Display Name"
+        required: false
+        default: ""
+        type: string
+      bundle_id:
+        description: "Optional override for Bundle ID"
+        required: false
+        default: ""
+        type: string
+      app_version:
+        description: "Optional override for Version (CFBundleShortVersionString)"
+        required: false
+        default: ""
+        type: string
+      xcode_scheme:
+        description: "Optional Xcode scheme (auto-detects Unity-iPhone if empty)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      DOWNLOAD_URL: ${{ inputs.download_url }}
+      UPLOAD_URL: ${{ inputs.upload_url }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      JOB_TOKEN: ${{ inputs.job_token }}
+      APP_NAME: ${{ inputs.app_name }}
+      BUNDLE_ID: ${{ inputs.bundle_id }}
+      APP_VERSION: ${{ inputs.app_version }}
+      XCODE_SCHEME: ${{ inputs.xcode_scheme }}
+
+    steps:
+      - name: Prepare helper & report start
+        run: |
+          cat << 'EOF' > /tmp/report_status.sh
+          #!/usr/bin/env bash
+          STATUS="$1"
+          MESSAGE="$2"
+          LOG_FILE="${3:-}"
+          if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ]; then
+            LOG_TAIL=$(tail -n 80 "$LOG_FILE" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
+          else
+            LOG_TAIL='""'
+          fi
+          MSG_JSON=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MESSAGE")
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Job-Token: $JOB_TOKEN" \
+            -d "{\"status\":\"$STATUS\",\"message\":$MSG_JSON,\"log\":$LOG_TAIL}" || true
+          EOF
+          chmod +x /tmp/report_status.sh
+          /tmp/report_status.sh "downloading" "Runner macOS đã nhận job, đang tải project từ server..."
+
+      - name: Download & Extract Xcode Project
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fSL -H "X-Job-Token: $JOB_TOKEN" "$DOWNLOAD_URL" -o "$RUNNER_TEMP/project.zip"
+          /tmp/report_status.sh "extracting" "Đang giải nén và kiểm tra cấu trúc Xcode project..."
+          unzip -q "$RUNNER_TEMP/project.zip" -d "$RUNNER_TEMP/src"
+          rm -f "$RUNNER_TEMP/project.zip"
+
+          # Find the .xcodeproj (ignore Pods)
+          XCODEPROJ=$(find "$RUNNER_TEMP/src" -maxdepth 4 -name "*.xcodeproj" -not -path "*/Pods/*" -not -path "*/__MACOSX/*" | head -n 1)
+          if [ -z "$XCODEPROJ" ]; then
+            echo "ERROR: Không tìm thấy file .xcodeproj trong file zip!" | tee "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+
+          PROJ_DIR=$(dirname "$XCODEPROJ")
+          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
+          echo "XCODEPROJ=$XCODEPROJ" >> "$GITHUB_ENV"
+          echo "Found project: $XCODEPROJ"
+
+          # Fix Windows-to-macOS execute permission loss on Unity scripts
+          find "$PROJ_DIR" -type f -name "*.sh" -exec chmod +x {} + || true
+          if [ -f "$PROJ_DIR/MapFileParser.sh" ]; then
+            chmod +x "$PROJ_DIR/MapFileParser.sh"
+          fi
+
+      - name: Install CocoaPods (if Podfile exists)
+        run: |
+          set -e
+          cd "$PROJ_DIR"
+          if [ -f "Podfile" ]; then
+            /tmp/report_status.sh "installing_pods" "Phát hiện Podfile, đang chạy pod install..."
+            pod install --repo-update 2>&1 | tee "$RUNNER_TEMP/build.log" || pod install 2>&1 | tee "$RUNNER_TEMP/build.log"
+            XCWORKSPACE=$(find "$PROJ_DIR" -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+            if [ -n "$XCWORKSPACE" ]; then
+              echo "XCWORKSPACE=$XCWORKSPACE" >> "$GITHUB_ENV"
+              echo "Using workspace: $XCWORKSPACE"
+            fi
+          fi
+
+      - name: Build Unsigned .app with xcodebuild
+        run: |
+          set -o pipefail
+          cd "$PROJ_DIR"
+
+          if [ -n "${XCWORKSPACE:-}" ]; then
+            TARGET_ARGS=("-workspace" "$XCWORKSPACE")
+          else
+            TARGET_ARGS=("-project" "$XCODEPROJ")
+          fi
+
+          # Auto-detect scheme if not provided
+          SCHEME="$XCODE_SCHEME"
+          if [ -z "$SCHEME" ]; then
+            SCHEMES_OUT=$(xcodebuild "${TARGET_ARGS[@]}" -list 2>/dev/null || true)
+            if echo "$SCHEMES_OUT" | grep -q "Unity-iPhone"; then
+              SCHEME="Unity-iPhone"
+            else
+              SCHEME=$(echo "$SCHEMES_OUT" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')
+            fi
+          fi
+
+          if [ -z "$SCHEME" ]; then
+            echo "ERROR: Không tìm thấy Xcode Scheme hợp lệ!" | tee "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+
+          echo "Building scheme: $SCHEME"
+          /tmp/report_status.sh "building" "Đang biên dịch Xcode (Scheme: $SCHEME)..."
+
+          DERIVED_DATA="$RUNNER_TEMP/DerivedData"
+          echo "DERIVED_DATA=$DERIVED_DATA" >> "$GITHUB_ENV"
+
+          xcodebuild \
+            "${TARGET_ARGS[@]}" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$DERIVED_DATA" \
+            ENABLE_BITCODE=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Package Unsigned .ipa (ESign Ready)
+        run: |
+          set -e
+          /tmp/report_status.sh "packaging" "Build thành công! Đang đóng gói file .ipa..."
+
+          APP_PATH=$(find "$DERIVED_DATA/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Không tìm thấy file .app sau khi build!" | tee -a "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+
+          PKG_DIR="$RUNNER_TEMP/package"
+          mkdir -p "$PKG_DIR/Payload"
+          cp -a "$APP_PATH" "$PKG_DIR/Payload/"
+
+          COPIED_APP=$(find "$PKG_DIR/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+          INFO_PLIST="$COPIED_APP/Info.plist"
+
+          # Optional metadata overrides directly in main app Info.plist (keeps UnityFramework intact)
+          if [ -n "$APP_NAME" ] && [ -f "$INFO_PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" "$INFO_PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $APP_NAME" "$INFO_PLIST"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$INFO_PLIST" 2>/dev/null || true
+          fi
+
+          if [ -n "$BUNDLE_ID" ] && [ -f "$INFO_PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$INFO_PLIST" 2>/dev/null || true
+          fi
+
+          if [ -n "$APP_VERSION" ] && [ -f "$INFO_PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$INFO_PLIST" 2>/dev/null || true
+          fi
+
+          # Remove any leftover _CodeSignature so ESign signs cleanly
+          rm -rf "$COPIED_APP/_CodeSignature"
+
+          cd "$PKG_DIR"
+          IPA_PATH="$RUNNER_TEMP/Output.ipa"
+          zip -qr -y "$IPA_PATH" Payload
+          echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
+          ls -lh "$IPA_PATH"
+
+      - name: Upload .ipa to Backend
+        run: |
+          set -e
+          /tmp/report_status.sh "uploading" "Đang đẩy file .ipa về server..."
+          curl -fSL -X PUT \
+            -H "X-Job-Token: $JOB_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            -T "$IPA_PATH" \
+            "$UPLOAD_URL"
+
+      - name: Report Failure
+        if: failure()
+        run: |
+          /tmp/report_status.sh "failed" "Build thất bại trên macOS runner. Xem log bên dưới." "$RUNNER_TEMP/build.log"
